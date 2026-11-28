@@ -15,8 +15,6 @@ import androidx.compose.ui.platform.LocalContext
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.ThemeController
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.darkColorScheme as miuixDarkColorScheme
-import top.yukonga.miuix.kmp.theme.lightColorScheme as miuixLightColorScheme
 
 /**
  * 应用统一主题分发器：按 [style] 在 Material3 与 Miuix 之间切换。
@@ -25,6 +23,9 @@ import top.yukonga.miuix.kmp.theme.lightColorScheme as miuixLightColorScheme
  */
 /** MIUI X 品牌色（用户指定 #FF3382FF） */
 private val MiuixBrandBlue = Color(0xFF3382FF)
+
+/** 深色模式下品牌蓝的种子色：提亮以保证深色背景上的对比度 */
+private val MiuixBrandBlueDark = Color(0xFF6BA6FF)
 
 @Composable
 fun FydTheme(style: UiStyle, dynamicColor: Boolean = true, content: @Composable () -> Unit) {
@@ -44,17 +45,25 @@ fun FydTheme(style: UiStyle, dynamicColor: Boolean = true, content: @Composable 
         }
         UiStyle.MIUIX -> {
             if (dynamicColor) {
-                val controller = remember { ThemeController(colorSchemeMode = ColorSchemeMode.MonetSystem) }
+                val controller = remember(dark) {
+                    ThemeController(
+                        colorSchemeMode = ColorSchemeMode.MonetSystem,
+                        isDark = dark,
+                    )
+                }
                 MiuixTheme(controller = controller) {
                     CompositionLocalProvider(LocalUiStyle provides UiStyle.MIUIX, content = content)
                 }
             } else {
-                val colors = if (dark) {
-                    miuixDarkColorScheme(primary = MiuixBrandBlue, primaryVariant = MiuixBrandBlue)
-                } else {
-                    miuixLightColorScheme(primary = MiuixBrandBlue, primaryVariant = MiuixBrandBlue)
+                val brandKey = if (dark) MiuixBrandBlueDark else MiuixBrandBlue
+                val controller = remember(dark) {
+                    ThemeController(
+                        colorSchemeMode = if (dark) ColorSchemeMode.Dark else ColorSchemeMode.Light,
+                        keyColor = brandKey,
+                        isDark = dark,
+                    )
                 }
-                MiuixTheme(colors = colors) {
+                MiuixTheme(controller = controller) {
                     CompositionLocalProvider(LocalUiStyle provides UiStyle.MIUIX, content = content)
                 }
             }
