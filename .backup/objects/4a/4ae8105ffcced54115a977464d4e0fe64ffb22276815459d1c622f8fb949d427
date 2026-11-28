@@ -1,0 +1,131 @@
+package com.mimo.findyoudevice
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.net.Uri
+import java.security.MessageDigest
+
+/**
+ * SharedPreferences 轻量封装。
+ * 覆盖四个必要键：
+ *  1) mode          当前运行模式："host" / "client"
+ *  2) passwordHash  主机 Web 触发页鉴权所需的 SHA-256 口令哈希(十六进制小写)
+ *  3) flashPath     主机爆闪的闪光灯设备节点路径(过 Root 写入 echo 1/0)
+ *  4) lastFindStamp 主机最近一次被"查找"的时间戳(epoch ms)
+ *
+ * 与 MainActivity 共用同一 SP 文件与 mode 键，保证首启/切换逻辑读取一致。
+ */
+object Prefs {
+
+    /** 与 MainActivity.SP_NAME("fyd_prefs") 保持同一文件 */
+    const val SP_NAME = "fyd_prefs"
+
+    // ---- 键名常量（供全工程引用，含 DAO/Service 等) ----
+    const val KEY_MODE = "mode"              // 值 "host"/"client"
+    const val KEY_PASSWORD_HASH = "passwordHash"   // 默认空串 → 视为未设口令
+    const val KEY_FLASH_PATH = "flashPath"         // 默认常见节点，可按 Root 设备调整
+    const val KEY_LAST_FIND = "lastFindStamp"      // 主机最近一次被查找时间
+    const val KEY_RINGTONE_URI = "ringtoneUri"      // 主机报警铃声 Uri（null/空 = 系统默认）
+    const val KEY_LOCK_FIND = "lockFind"            // 查找锁定：true=无限时长，false=15s 自动停止
+
+    private const val DEFAULT_FLASH =
+        "/sys/class/leds/torch-light/brightness"
+
+    fun sp(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE)
+
+    // --------------------------------------------------------------------
+    // 模式
+    // --------------------------------------------------------------------
+    fun getMode(context: Context): String? =
+        sp(context).getString(KEY_MODE, null)
+
+    fun setMode(context: Context, mode: String) {
+        sp(context).edit().putString(KEY_MODE, mode).apply()
+    }
+
+    fun isHost(context: Context): Boolean = getMode(context) == MainActivity.MODE_HOST
+
+    // --------------------------------------------------------------------
+    // 口令（SHA-256 十六进制小写），空视为未启用鉴权
+    // --------------------------------------------------------------------
+    fun getPasswordHash(context: Context): String =
+        sp(context).getString(KEY_PASSWORD_HASH, "") ?: ""
+
+    /** 保存哈希，应传入由 [sha256] 计算后的结果 */
+    fun setPasswordHash(context: Context, hash: String) {
+        sp(context).edit().putString(KEY_PASSWORD_HASH, hash).apply()
+    }
+
+    /**
+     * Web 触发页 Basic Auth 校验辅助：host 传入已摘出的明文密码，
+     * 校验其 SHA-256 是否与存储一致。存储为空时不要求口令。
+     */
+    fun verifyPassword(context: Context, clearText: String): Boolean {
+        val stored = getPasswordHash(context)
+        return stored.isBlank() || stored.equals(sha256(clearText ?: ""), ignoreCase = true)
+    }
+
+    /** SHA-256 hex（供设置页保存、以及 LanScanner → /find 生成 Basic 头部复用） */
+    fun sha256(text: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    // --------------------------------------------------------------------
+    // 闪光灯节点路径
+    // --------------------------------------------------------------------
+    fun getFlashPath(context: Context): String =
+        sp(context).getString(KEY_FLASH_PATH, DEFAULT_FLASH) ?: DEFAULT_FLASH
+
+    fun setFlashPath(context: Context, path: String) {
+        sp(context).edit().putString(KEY_FLASH_PATH, path).apply()
+    }
+
+    // --------------------------------------------------------------------
+    // 主机最近一次被查找时间
+    // --------------------------------------------------------------------
+    fun getLastFind(context: Context): Long =
+        sp(context).getLong(KEY_LAST_FIND, 0L)
+
+    fun setLastFind(context: Context, stamp: Long) {
+        sp(context).edit().putLong(KEY_LAST_FIND, stamp).apply()
+    }
+
+    // --------------------------------------------------------------------
+    // 主机报警铃声（null = 未自定义，播放系统默认闹钟/内置音）
+    // --------------------------------------------------------------------
+    fun getRingtoneUri(context: Context): Uri? =
+        sp(context).getString(KEY_RINGTONE_URI, null)?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+
+    fun setRingtoneUri(context: Context, uri: Uri?) {
+        val editor = sp(context).edit()
+        if (uri == null || uri.toString().isBlank()) editor.remove(KEY_RINGTONE_URI)
+        else editor.putString(KEY_RINGTONE_URI, uri.toString())
+        editor.apply()
+    }
+
+    // --------------------------------------------------------------------
+    // 客户端：按 IP 记忆的解锁密码（明文存于本机 SP；为空 = 未记忆/免密）
+    // --------------------------------------------------------------------
+    private fun passKey(ip: String) = "devPass_" + ip.trim()
+
+    fun getDevicePassword(context: Context, ip: String): String =
+        sp(context).getString(passKey(ip), "") ?: ""
+
+    fun setDevicePassword(context: Context, ip: String, password: String) {
+        val editor = sp(context).edit()
+        if (password.isBlank()) editor.remove(passKey(ip))
+        else editor.putString(passKey(ip), password)
+        editor.apply()
+    }
+
+    // --------------------------------------------------------------------
+    // 主机：查找锁定开关（true=无限时长，直至手动/远程停止；false=15s 自动停止）
+    // --------------------------------------------------------------------
+    fun isLockFind(context: Context): Boolean = sp(context).getBoolean(KEY_LOCK_FIND, false)
+
+    fun setLockFind(context: Context, lock: Boolean) {
+        sp(context).edit().putBoolean(KEY_LOCK_FIND, lock).apply()
+    }
+}
