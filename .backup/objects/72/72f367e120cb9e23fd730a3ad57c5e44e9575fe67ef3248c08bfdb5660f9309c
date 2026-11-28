@@ -1,0 +1,186 @@
+package com.mimo.findyoudevice
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Toast
+import androidx.fragment.app.Fragment
+import androidx.fragment.app.activityViewModels
+import androidx.lifecycle.lifecycleScope
+import com.mimo.findyoudevice.databinding.FragmentHostBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 主机模式（需 Root）。
+ *
+ * 职责：
+ *  - 顶部信息卡显示本机型号/设备名/电量（优先 Root `dumpsys battery`，失败回退 BatteryManager）；
+ *  - Web 开关：开启即 start HostService（前台服务承载 NanoHTTPD 于 :1145），关闭即 stop；
+ *  - 口令修改：明文 → SHA-256 后经 Prefs 持久化，供 /find Basic Auth 校验；
+ *  - 闪光灯节点路径：存储到 Prefs，供爆闪循环读取。
+ *
+ * 免定位/免相机：型号走 Build，电量走系统电池服务，仅端口操作不涉权限。
+ */
+class HostFragment : Fragment() {
+
+    private var _binding: FragmentHostBinding? = null
+    private val binding get() = _binding!!
+
+    private val sharedViewModel: MainViewModel by activityViewModels()
+
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+        _binding = FragmentHostBinding.inflate(inflater, container, false)
+        return binding.root
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        fillDeviceInfo()
+        bindModelBuilder()
+        bindServiceSwitch()
+        bindLastFind()
+    }
+
+    private fun bindModelBuilder() {
+        binding.tvModel.text = "型号：" + (Build.MODEL ?: "未知")
+        binding.tvDevice.text = "设备：" + (Build.DEVICE ?: "未知")
+    }
+
+    // ---- 电量：先 Root 内执行 dumpsys battery；拿不到则 fallback 平台 API ----
+    private fun fillDeviceInfo() {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val level = withContext(Dispatchers.IO) { rootBatteryLevel(requireContext()) }
+            binding.tvBattery.text = "电量：${if (level >= 0) "$level%" else "未知"}"
+        }
+    }
+
+    private fun rootBatteryLevel(ctx: Context): Int {
+        // Root：dumpsys battery 里 level 行；失败不抛
+        val rootOut = RootShell.execOrIgnore("dumpsys battery")
+        val rootLevel = rootOut?.lineSequence()
+            ?.firstOrNull { it.trim().startsWith("level", true) }
+            ?.filter { it.isDigit() }
+            ?.takeIf { it.isNotBlank() }
+            ?.toIntOrNull()
+        if (rootLevel != null) return rootLevel
+        // fallback 系统 BatteryManager
+        return runCatching {
+            val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            (bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1)
+        }.getOrDefault(-1)
+    }
+
+    // ---- Web 服务开关（用 SP 记录的运行态还原界面）----
+    private fun bindServiceSwitch() {
+        val ctx = requireContext()
+        val runningNow = Prefs.sp(ctx).getBoolean(HostService.KEY_WEB_RUNNING, false)
+        binding.switchWeb.isChecked = runningNow
+        renderPortText(runningNow)
+
+        binding.switchWeb.setOnCheckedChangeListener { _, isChecked ->
+            if (isChecked) {
+                HostService.start(ctx)
+                val vm = sharedViewModel
+                vm.setWebServerState(true, HostService.DEFAULT_PORT)
+                Toast.makeText(ctx, "Web 服务已启动", Toast.LENGTH_SHORT).show()
+            } else {
+                HostService.stop(ctx)
+                val vm = sharedViewModel
+                vm.setWebServerState(false, HostService.DEFAULT_PORT)
+                Toast.makeText(ctx, "Web 服务已停止", Toast.LENGTH_SHORT).show()
+            }
+            renderPortText(isChecked)
+            Prefs.sp(ctx).edit().putBoolean(HostService.KEY_WEB_RUNNING, isChecked).apply()
+        }
+    }
+
+    private fun renderPortText(running: Boolean) {
+        val lan = lanIpv4() ?: "本机IP"
+        binding.tvPortText.text = if (running) {
+            "监听 :$DEFAULT_PORT · http://$lan:$DEFAULT_PORT（点击复制）"
+        } else {
+            "监听端口：未启动"
+        }
+        binding.tvPortText.setOnClickListener {
+            if (running) {
+                val url = "http://$lan:$DEFAULT_PORT"
+                val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("fyd_url", url))
+                Toast.makeText(requireContext(), "已复制 $url", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** 免定位枚举站点本地 IPv4，用于向用户展示局域网访问地址 */
+    private fun lanIpv4(): String? = runCatching {
+        Collections.list(NetworkInterface.getNetworkInterfaces()).forEach { ni ->
+            if (!ni.isUp || ni.isLoopback) return@forEach
+            Collections.list(ni.inetAddresses).forEach { a ->
+                if (a is Inet4Address && !a.isLoopbackAddress && a.isSiteLocalAddress) {
+                    return a.hostAddress
+                }
+            }
+        }
+        null
+    }.getOrNull()
+
+    // ---- 上次被查找时间 ----
+    private fun bindLastFind() {
+        val stamp = Prefs.getLastFind(requireContext())
+        binding.tvLastFind.text = if (stamp > 0) {
+            try {
+                SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(stamp))
+            } catch (_: Exception) { "从未" }
+        } else {
+            "从未"
+        }
+    }
+
+    // ---- 口令保存（SHA-256，空则清空回到"免口令"）----
+    private fun savePassword() {
+        val ctx = requireContext()
+        val raw = binding.etNewPassword.text?.toString()?.trim() ?: ""
+        Prefs.setPasswordHash(ctx, if (raw.isEmpty()) "" else Prefs.sha256(raw))
+        binding.etNewPassword.setText("")
+        Toast.makeText(ctx, if (raw.isEmpty()) "已清除口令" else "口令已保存", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun saveFlashPath() {
+        val ctx = requireContext()
+        val p = binding.etFlashPath.text?.toString()?.trim().orEmpty()
+        Prefs.setFlashPath(ctx, p)
+        Toast.makeText(ctx, "闪光灯节点已保存", Toast.LENGTH_SHORT).show()
+    }
+
+    // -- 点击事件统一在此绑定 --
+    private fun bindClicks() {
+        binding.btnSavePassword.setOnClickListener { savePassword() }
+        binding.btnSaveFlash.setOnClickListener { saveFlashPath() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        bindClicks()
+        fillDeviceInfo()
+        bindLastFind()
+    }
+
+    override fun onDestroyView() {
+        super.onDestroyView()
+        _binding = null
+    }
+}
