@@ -1,0 +1,116 @@
+package com.mimo.findyoudevice
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.RingtoneManager
+import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.provider.Settings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 查找报警响铃器（免 Root 也能发声）。
+ *
+ * 背景：/find 触发后若仅依赖 Root 指令（input/media 音量/写 sysfs），在 Root 未授权或
+ * 无对应节点时主机可能“毫无反应”。本类使用应用内 MediaPlayer 在 **ALARM(闹钟)** 音频流上
+ * 循环播放系统闹钟/铃声，并叠加振动——该路径不依赖 Root，任何被触发的主机都能响起来。
+ *
+ * 用法：触发线程调 [start]，[durationMs] 结束后自动停止，或随时调 [stop]。
+ */
+object AlarmRinger {
+
+    @Volatile private var player: MediaPlayer? = null
+    @Volatile private var vibrator: Vibrator? = null
+    private val active = AtomicBoolean(false)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    /** 开始播放报警音 + 振动；自动在 [durationMs] 后停止。重复调用先停旧的。 */
+    fun start(context: Context, durationMs: Long = 30_000L) {
+        stop()
+        val app = context.applicationContext
+        if (!active.compareAndSet(false, true)) return
+
+        // 闹钟流循环播放：优先系统闹钟铃声，其次默认铃声
+        val uri: Uri = runCatching {
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+        }.getOrNull()?.takeIf { it != null }
+            ?: Settings.System.DEFAULT_ALARM_ALERT_URI
+            ?: Settings.System.DEFAULT_RINGTONE_URI
+
+        try {
+            val attrs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            } else null
+
+            val mp = MediaPlayer()
+            if (attrs != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                mp.setAudioAttributes(attrs)
+            } else {
+                @Suppress("DEPRECATION")
+                mp.setAudioStreamType(android.media.AudioManager.STREAM_ALARM)
+            }
+            mp.setDataSource(app, uri)
+            mp.isLooping = true
+            mp.setOnErrorListener { _, _, _ ->
+                // 资源错误（如无铃声文件）静默处理，不崩溃
+                true
+            }
+            mp.prepare()
+            mp.start()
+            player = mp
+
+            vibrator = app.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            vibratePattern(true)
+        } catch (_: Exception) {
+            // 播放失败（无铃声/被策略限制）静默降级
+            player?.release()
+            player = null
+        }
+
+        scope.launch {
+            delay(durationMs)
+            stop()
+        }
+    }
+
+    /** 停止播放与振动，释放资源 */
+    fun stop() {
+        if (!active.compareAndSet(true, false)) {
+            // 仍尝试清理半初始化残留
+        }
+        vibratePattern(false)
+        vibrator = null
+        runCatching { player?.stop() }
+        runCatching { player?.release() }
+        player = null
+    }
+
+    private fun vibratePattern(on: Boolean) {
+        val v = vibrator ?: return
+        if (!v.hasVibrator()) return
+        runCatching {
+            if (on) {
+                val pattern = longArrayOf(0, 600, 400, 600, 400)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    v.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.vibrate(pattern, 0)
+                }
+            } else {
+                v.cancel()
+            }
+        }
+    }
+}
