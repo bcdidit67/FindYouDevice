@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="?attr/colorSurface">
+
+    <!-- 顶部两行区域：模式角标行 + AppBar 行（含工具 Menu） -->
+    <LinearLayout
+        android:id="@+id/toolbarArea"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="?attr/colorSurface">
+
+        <!-- 第一行：本机局域网 IP + 设备图标，通过顶栏子项承载 -->
+        <com.google.android.material.appbar.MaterialToolbar
+            android:id="@+id/toolbar"
+            android:layout_width="match_parent"
+            android:layout_height="?attr/actionBarSize"
+            app:title="@string/app_name"
+            app:titleCentered="false">
+
+            <!-- 设备图标（Material：设备/手机，居中于导航但不可点击则不占用） -->
+            <ImageView
+                android:id="@+id/ivDeviceIcon"
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_gravity="center_vertical"
+                android:src="@android:drawable/ic_menu_compass"
+                app:tint="?attr/colorOnSurfaceVariant"
+                android:contentDescription="@null" />
+
+        </com.google.android.material.appbar.MaterialToolbar>
+
+        <!-- 副标题行：模式角标、IP 与 version 提示聚合为 Chip 组 -->
+        <com.google.android.material.chip.ChipGroup
+            android:id="@+id/topChipGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingHorizontal="16dp"
+            android:paddingBottom="8dp"
+            app:chipSpacingHorizontal="8dp"
+            app:singleSelection="true">
+
+            <!-- 模式角标：点击弹出「切换模式」弹窗 -->
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chipMode"
+                style="@style/Widget.Material3.Chip.Assist"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:chipIconVisible="false"
+                app:clickable="true" />
+
+            <!-- 本机局域网 IP 展示（免定位，读活跃网卡） -->
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chipIp"
+                style="@style/Widget.Material3.Chip.Assist"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:chipIconVisible="false"
+                app:clickable="false" />
+
+        </com.google.android.material.chip.ChipGroup>
+    </LinearLayout>
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="?attr/colorOutlineVariant" />
+
+    <!-- 模式内容：客户端 Fragment / 主机 Fragment 在此替换 -->
+    <FrameLayout
+        android:id="@+id/fragmentContainer"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+
+</LinearLayout>
