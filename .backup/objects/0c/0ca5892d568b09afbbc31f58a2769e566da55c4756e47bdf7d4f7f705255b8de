@@ -1,0 +1,42 @@
+package com.mimo.findyoudevice
+
+import android.content.Context
+import android.content.SharedPreferences
+
+/**
+ * 主机端偏好项的统一键集中定义。
+ *
+ * HostFragment（密码/闪光灯节点 UI）与 HostService/WebServer（鉴权/爆闪/记录）
+ * 均须通过本对象读取同一 SharedPreferences（fyd_prefs），避免散落键名不一致。
+ */
+object HostPrefs {
+
+    /** 与 MainActivity 保持同一份 SharedPreferences 文件 */
+    const val SP_NAME = MainActivity.SP_NAME
+
+    /** 固定鉴权用户名（Basic 首个字段） */
+    const val DEFAULT_USER = "admin"
+
+    /** 存：密码的 SHA-256 十六进制哈希（小写） */
+    const val KEY_PASSWORD_HASH = "host_password_hash"
+
+    /** 存：更简单的 X-Token 明文（客户端设置密码时的"找机密钥"），鉴权任选其一 */
+    const val KEY_TOKEN = "host_token"
+
+    /** 存：闪光灯 sysfs 节点路径，未配置时回退默认 flashlight 节点 */
+    const val KEY_FLASH_NODE = "flashlight_node"
+
+    /** 存：最近一次被成功查找的时间戳（epoch millis） */
+    const val KEY_LAST_FIND = "host_last_find"
+
+    /** 存：循环播放的铃声 URI（可选，配置由 HostFragment 负责） */
+    const val KEY_RINGTONE = "host_ringtone"
+
+    const val DEFAULT_FLASH_NODE = "/sys/class/leds/flashlight/brightness"
+
+    /** Root 是否可用的结果缓存键（isRooted 判定） */
+    const val KEY_ROOT_STATE = "host_root_state"
+
+    fun sp(context: Context): SharedPreferences =
+        context.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE)
+}
