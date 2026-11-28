@@ -1,0 +1,51 @@
+package com.mimo.findyoudevice
+
+import android.content.Context
+
+/**
+ * 统一“找机报警”动作序列。
+ *
+ * 供两条链路共用，保证行为一致：
+ *  - 远端触发：WebServer /find 鉴权通过后（rootActionExecutor 线程）；
+ *  - 本地自测：主机页“测试报警效果”按钮（自身起子线程）。
+ *
+ * 序列（按序，各自独立 try 不互相牵连）：
+ *  A. 响铃 + 振动（应用内 MediaPlayer/内置音，免 Root，播放 Prefs 自定义铃声或系统默认/内置音）；
+ *  B. Root 一次性指令：亮屏、常亮、解锁、闹钟流音量拉满（无 Root 静默跳过，不影响 A/C）；
+ *  C. 闪光灯闪烁：Camera2 免 Root 优先（需 CAMERA 权限），失败自动回退 Root sysfs；
+ *  D. 收尾：关屏幕常亮、熄灭闪光灯由各模块 finally 兜底。
+ *
+ * [run] 内部自行启动子线程，调用方可位于任意线程；返回前动作已在后台执行。
+ */
+object AlarmActions {
+
+    /** 启动一次完整报警，时长 [durationMs]（默认 30s，本地自测建议 10~12s） */
+    fun run(context: Context, durationMs: Long = 30_000L) {
+        val app = context.applicationContext
+        Thread {
+            // ---- A. 响铃 + 振动（自定义铃声 → 系统默认闹钟 → 内置音逐级兜底）----
+            AlarmRinger.start(app, durationMs, Prefs.getRingtoneUri(app))
+
+            // ---- B. Root 指令：亮屏 / 常亮 / 解锁 / 闹钟流音量拉满（可无 Root）----
+            val cmds = listOf(
+                "input keyevent KEYCODE_WAKEUP",
+                "svc power stayon true",
+                "input keyevent 82",
+                "input keyevent 82",
+                "cmd media_session volume --stream 4 --set 15",
+                "media volume --stream 4 --set 15",
+            )
+            cmds.forEach { RootShell.execOrIgnore(it) }
+
+            // ---- C. 闪光灯闪烁：Camera2 免 Root 优先，失败回退 Root sysfs ----
+            val torchTaken = TorchBlinker.tryStart(app, durationMs)
+            if (!torchTaken) TorchBlinker.blinkSysfs(app, durationMs)
+
+            // ---- D. 收尾关常亮（闪光灯在各自 finally 中兜底熄灭）----
+            RootShell.execOrIgnore("svc power stayon false")
+        }.apply {
+            name = "fyd-alarm"
+            start()
+        }
+    }
+}
