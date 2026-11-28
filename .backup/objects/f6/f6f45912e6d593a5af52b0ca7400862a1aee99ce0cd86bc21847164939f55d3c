@@ -1,0 +1,31 @@
+# ===== Gradle =====
+.gradle/
+build/
+captures/
+
+# ===== Android Studio / IDE =====
+.idea/
+*.iml
+.DS_Store
+.externalNativeBuild/
+.cxx/
+*.log
+
+# ===== 本地环境配置（含本机 SDK 路径，勿提交）=====
+local.properties
+
+# ===== 签名与密钥 =====
+*.jks
+*.keystore
+
+# ===== APK / 安装包产物 =====
+*.apk
+*.aab
+*.zip
+
+# ===== 本机备份 / 会话快照（含隐私，勿提交）=====
+.backup/
+.operit/
+
+# ===== 其它 =====
+old.apk
