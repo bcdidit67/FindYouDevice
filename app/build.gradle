@@ -13,8 +13,8 @@ android {
         applicationId "com.mimo.findyoudevice"
         minSdk 26
         targetSdk 34
-        versionCode 4
-        versionName "1.1.1"
+        versionCode 5
+        versionName "1.2.0"
 
         // KSP 备选：此处使用 kapt (Room compiler)
     }
@@ -71,6 +71,8 @@ dependencies {
 
     // ---- Miuix 组件库（类小米风格, Apache-2.0）----
     implementation 'top.yukonga.miuix.kmp:miuix-ui:0.9.1'
+    // Miuix 官方 Preference 体系（SwitchPreference / ArrowPreference / OverlayDropdownPreference）
+    implementation 'top.yukonga.miuix.kmp:miuix-preference:0.9.1'
 
     // ---- Compose 基础（供 Miuix 与自写 Compose 页面使用）----
     implementation 'androidx.activity:activity-compose:1.12.4'
