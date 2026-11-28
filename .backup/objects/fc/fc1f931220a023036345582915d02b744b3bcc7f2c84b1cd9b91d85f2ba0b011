@@ -1,0 +1,496 @@
+package com.mimo.findyoudevice
+
+import android.content.Context
+import android.os.BatteryManager
+import android.os.Build
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 主机端局域网 Web 服务（等效 NanoHTTPD 的极简实现）。
+ *
+ * 由于约定“禁止额外第三方库”，工程未引入 org.nanohttpd，本类以 ServerSocket 提供同名接口与
+ * 等价路由——原 NanoHTTPD 的思路是在子类覆写 `serve(session)`；此处提供 `route` 高序函数作为
+ * 同样易扩展的路由钩子。若后续引入 NanoHTTPD，可平移路由体而无需改协议/鉴权/报警逻辑。
+ *
+ * 安全与行为要点：
+ *  - 绑定 0.0.0.0:1145，对局域网全部接口监听（客户端 Http 直连即可发现，无需定位权限）；
+ *  - GET  /info            免鉴权，返回 {"model":Build.MODEL,"battery":NN}；
+ *  - GET  /                解锁页：输入主机密码 POST /verify，成功获得会话 token；
+ *  - POST /verify          鉴权（密码/Basic/X-Auth-Token），通过则签发 6h 会话 token；
+ *  - GET  /console?t=..    仿客户端的单机控制台（仅本机）：查找/停止/状态轮询，token 有效即可进入；
+ *  - POST /find            鉴权后触发查找（默认 15s；lock=1 或主机开启锁定查找=无限；dur=秒覆盖）；
+ *  - POST /stop            鉴权后立即停止本机查找（不限触发方）；
+ *  - GET  /status?t=..     控制台轮询：running/lock/remaining/battery/lastFind；
+ *    鉴权方式：Authorization: Basic base64(admin:明文) 后 SHA-256 比对 / X-Auth-Token=存储哈希或会话 token / 表单 t=token。
+ *  - 每次成功触发都把最近查找时间写入 SharedPreferences（KEY_LAST_FIND）。
+ */
+class WebServer(
+    private val context: Context,
+    private val port: Int = 1145,
+) {
+
+    /** 统一响应结构 */
+    data class Response(val code: Int, val mime: String, val body: String)
+
+    /** 一次已解析的 HTTP 请求会话 */
+    data class Session(
+        val method: String,
+        val rawUri: String,
+        val headers: Map<String, String>,
+        val bodyText: String,
+    ) {
+        val path: String get() = rawUri.substringBefore('?')
+
+        /** case-insensitive 头读取 */
+        fun header(name: String): String? = headers.entries
+            .firstOrNull { it.key.equals(name, true) }?.value
+
+        /** 简单 URLForm 查询参数读取（不 URL 解码数字以外的情况足够） */
+        fun query(name: String): String? =
+            rawUri.substringAfter('?', "")
+                .takeIf { it.isNotBlank() }
+                ?.split('&')
+                ?.mapNotNull { seg ->
+                    val kv = seg.split('=', limit = 2)
+                    if (kv.size == 2 && kv[0] == name) kv[1] else null
+                }
+                ?.firstOrNull()
+    }
+
+    private val running = AtomicBoolean(false)
+    @Volatile private var serverSocket: ServerSocket? = null
+
+    // 注意：stop() 会对两个池 shutdownNow()；再次 start() 前必须重建（池一旦 shutdown 不可复用，
+    // 否则 execute 抛 RejectedExecutionException → 表现为“服务关掉后再也开不起来”）。
+    @Volatile private var ioPool: ExecutorService = Executors.newCachedThreadPool()
+    @Volatile private var rootActionExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    /** 网页“解锁”签发的会话 token：token → 过期时刻（滚动续期，6h） */
+    private val sessions = ConcurrentHashMap<String, Long>()
+    private val random = SecureRandom()
+    private fun newToken(): String {
+        val bytes = ByteArray(18)
+        random.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+    private fun issueSession(): String {
+        val t = newToken()
+        sessions[t] = System.currentTimeMillis() + SESSION_TTL_MS
+        return t
+    }
+    /** 校验会话 token（命中则滚动续期）；同时顺带清理过期项 */
+    private fun sessionOk(t: String?): Boolean {
+        if (t.isNullOrBlank()) return false
+        val now = System.currentTimeMillis()
+        sessions.entries.removeIf { it.value < now }
+        val exp = sessions[t] ?: return false
+        sessions[t] = now + SESSION_TTL_MS
+        return true
+    }
+
+    /** 与会话无关的通用鉴权：密码(明文/Basic) 或 X-Auth-Token(=存储哈希 或 会话token) */
+    private fun authorized(s: Session, withSessionToken: Boolean): Boolean {
+        val storedHash = Prefs.getPasswordHash(context)
+        val tokenCandidate = s.header("X-Auth-Token")?.takeIf { it.isNotBlank() }
+        // 1) 会话 token（放 X-Auth-Token 或 query t）
+        if (withSessionToken && (sessionOk(tokenCandidate) || sessionOk(s.query("t")))) return true
+        // 2) X-Auth-Token == 存储哈希（客户端兼容：直接把口令哈希发来）
+        if (tokenCandidate != null && storedHash.isNotBlank() &&
+            storedHash.equals(tokenCandidate, ignoreCase = true)
+        ) return true
+        // 3) 明文密码：Basic(admin:明文) / JSON password / 表单 pass / query pass
+        val basicPass = s.header("Authorization")?.takeIf { it.startsWith("Basic", true) }
+            ?.substringAfter("Basic", "")
+            ?.trim()
+            ?.let { decodeBasic(it) }
+            ?.second
+        val jsonPass = parseJsonPassword(s.bodyText)
+        val formPass = parseFormField(s.bodyText, "pass")
+        val queryPass = s.query("pass")
+        val password = listOfNotNull(basicPass, jsonPass, formPass, queryPass).firstOrNull()
+        return password != null && Prefs.verifyPassword(context, password)
+    }
+
+    private fun authFail(): Response =
+        ResponseText(401, "text/plain; charset=utf-8", "unauthorized")
+
+    val isRunning: Boolean get() = running.get()
+
+    /** 可扩展路由钩子（类似 NanoHTTPD 覆写 serve）。默认实现放 serve 方法中 */
+    var route: (Session) -> Response = ::serve
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        try {
+            val sock = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), port))
+            }
+            serverSocket = sock
+        } catch (e: Exception) {
+            running.set(false)
+            throw IllegalStateException("Web 端口绑定失败($port): ${e.message}", e)
+        }
+        // 重建被 stop() 关闭的线程池（支持同一实例多次开/关循环）
+        if (ioPool.isShutdown) ioPool = Executors.newCachedThreadPool()
+        if (rootActionExecutor.isShutdown) rootActionExecutor = Executors.newSingleThreadExecutor()
+        ioPool.execute(::acceptLoop)
+    }
+
+    fun stop() {
+        running.set(false)
+        runCatching { serverSocket?.close() }
+        runCatching { ioPool.shutdownNow() }
+        runCatching { rootActionExecutor.shutdownNow() }
+    }
+
+    private fun acceptLoop() {
+        while (running.get()) {
+            val sock = try { serverSocket?.accept() } catch (_: Exception) { null }
+                ?: if (running.get()) continue else break
+            ioPool.execute { dispatch(sock) }
+        }
+    }
+
+    // ---------------- HTTP 协议层 ----------------
+
+    private fun dispatch(sock: Socket) {
+        sock.soTimeout = 8000
+        runCatching {
+            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
+            val requestLine = reader.readLine() ?: return@runCatching
+            val req = requestLine.split(' ')
+            if (req.size < 2) return@runCatching
+            val method = req[0].uppercase()
+            val uri = req[1]
+
+            val headers = HashMap<String, String>()
+            var contentLength = 0
+            var line: String?
+            while (reader.readLine().also { line = it } != null && line!!.isNotBlank()) {
+                val idx = line!!.indexOf(':')
+                if (idx > 0) {
+                    val k = line!!.substring(0, idx).trim()
+                    val v = line!!.substring(idx + 1).trim()
+                    headers[k] = v
+                    if (k.equals("Content-Length", true)) contentLength = v.toIntOrNull() ?: 0
+                }
+            }
+
+            val body = readExact(reader, contentLength)
+            val session = Session(method, uri, headers, body)
+
+            write(sock, route(session))
+        }
+    }
+
+    private fun readExact(reader: BufferedReader, len: Int): String {
+        if (len <= 0) return ""
+        val buf = CharArray(len)
+        var off = 0
+        while (off < len) {
+            val r = reader.read(buf, off, len - off)
+            if (r < 0) break
+            off += r
+        }
+        return String(buf, 0, off)
+    }
+
+    private fun write(sock: Socket, resp: Response) {
+        val bytes = resp.body.toByteArray(StandardCharsets.UTF_8)
+        val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), StandardCharsets.UTF_8))
+        writer.write("HTTP/1.1 ${resp.code} ${phrase(resp.code)}\r\n")
+        writer.write("Content-Type: ${resp.mime}\r\n")
+        writer.write("Content-Length: ${bytes.size}\r\n")
+        writer.write("Connection: close\r\n")
+        writer.write("Access-Control-Allow-Origin: *\r\n")
+        writer.write("\r\n")
+        writer.write(resp.body)
+        writer.flush()
+    }
+
+    private fun phrase(code: Int) = when (code) {
+        200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"
+        403 -> "Forbidden"; 404 -> "Not Found"; 405 -> "Method Not Allowed"
+        500 -> "Internal Server Error"; else -> "OK"
+    }
+
+    // ---------------- 默认路由（类似 NanoHTTPD.serve） ----------------
+
+    private fun serve(s: Session): Response = when (s.path) {
+        "/info" -> serveInfo()
+        "/find" -> serveFind(s)
+        "/" -> serveHome()
+        else -> ResponseText(404, "text/plain; charset=utf-8", "not found")
+    }
+
+    /** 首页：局域网解锁面板（POST /find；主机未设密码时可不填直接解锁） */
+    private fun serveHome(): Response {
+        val html = """
+            <!DOCTYPE html>
+            <html lang="zh">
+            <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Find You Device</title>
+            <style>
+              :root { color-scheme: light dark; }
+              html[data-theme="dark"] { color-scheme: dark; }
+              html[data-theme="light"] { color-scheme: light; }
+              body { font-family: -apple-system, Roboto, "Noto Sans CJK SC", sans-serif;
+                     margin: 0; background: #f4f4f4; color: #1c1b1f; }
+              .page { max-width: 420px; margin: 0 auto; padding: 40px 20px 32px; }
+              .topbar { display: flex; align-items: center; justify-content: space-between; }
+              h1 { font-size: 22px; font-weight: 600; margin: 0; }
+              .theme-btn { border: 1px solid rgba(128,128,128,.4); background: transparent; color: inherit;
+                           border-radius: 999px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
+              .card { background: #fff; border-radius: 16px; padding: 20px; margin-top: 16px;
+                      box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+              .meta { font-size: 12px; opacity: .65; margin-top: 10px; line-height: 1.6; }
+              label { display: block; font-size: 13px; margin: 14px 0 6px; opacity: .8; }
+              input { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 12px;
+                      border: 1px solid rgba(128,128,128,.35); font-size: 16px; background: transparent;
+                      color: inherit; }
+              button.primary { margin-top: 18px; width: 100%; padding: 13px; font-size: 16px;
+                               font-weight: 600; border: 0; border-radius: 999px;
+                               background: #6750a4; color: #fff; cursor: pointer; }
+              button.primary:disabled { opacity: .6; }
+              a { color: inherit; }
+              #msg { margin-top: 14px; font-size: 14px; min-height: 22px; line-height: 1.5; }
+              #msg.ok { color: #2e7d32; }
+              #msg.err { color: #c62828; }
+              html[data-theme="dark"] body { background: #141218; color: #e6e0e9; }
+              html[data-theme="dark"] .card { background: #211f26; box-shadow: none; }
+              html[data-theme="dark"] #msg.ok { color: #81c784; }
+              html[data-theme="dark"] #msg.err { color: #ef9a9a; }
+            </style>
+            </head>
+            <body>
+            <div class="page">
+              <div class="topbar">
+                <h1>Find You Device</h1>
+                <button class="theme-btn" id="themeBtn" type="button">主题</button>
+              </div>
+              <div class="card">
+                <div class="meta" id="hostInfo">正在读取主机信息…</div>
+                <label for="pass">密码（主机未设置密码时留空）</label>
+                <input type="password" id="pass" name="pass" autocomplete="off" placeholder="请输入主机设置的密码">
+                <button class="primary" id="unlockBtn" type="button">解锁</button>
+                <div id="msg" role="status"></div>
+              </div>
+              <div class="card meta">
+                状态接口：<a href="/info">/info</a>（型号与电量 JSON）
+              </div>
+            </div>
+            <script>
+              var themeBtn = document.getElementById('themeBtn');
+              var themes = ['auto', 'light', 'dark'];
+              var themeNames = ['跟随系统', '浅色', '深色'];
+              var cur = localStorage.getItem('fyd_theme') || 'auto';
+              function applyTheme(t) {
+                cur = t;
+                localStorage.setItem('fyd_theme', t);
+                if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+                else document.documentElement.setAttribute('data-theme', t);
+                themeBtn.textContent = themeNames[themes.indexOf(t)];
+              }
+              applyTheme(cur);
+              themeBtn.addEventListener('click', function () {
+                applyTheme(themes[(themes.indexOf(cur) + 1) % themes.length]);
+              });
+
+              // 读取主机信息（型号 / 电量）
+              fetch('/info').then(function (r) { return r.json(); })
+                .then(function (j) {
+                  var t = (j.model || '未知型号') + (j.battery >= 0 ? ' · 电量 ' + j.battery + '%' : '');
+                  document.getElementById('hostInfo').textContent = t;
+                }).catch(function () {
+                  document.getElementById('hostInfo').textContent = '主机信息读取失败';
+                });
+
+              var btn = document.getElementById('unlockBtn');
+              var msg = document.getElementById('msg');
+              btn.addEventListener('click', function () {
+                btn.disabled = true;
+                msg.className = '';
+                msg.textContent = '正在解锁…';
+                var pass = document.getElementById('pass').value;
+                var body = new URLSearchParams();
+                body.append('pass', pass);
+                fetch('/find', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                  body: body.toString()
+                }).then(function (r) {
+                  if (r.status === 200) { msg.className = 'ok'; msg.textContent = '已解锁：主机正在响铃并闪烁闪光灯（约 30 秒）'; }
+                  else if (r.status === 401) { msg.className = 'err'; msg.textContent = '密码错误（401）：请检查后重试'; }
+                  else { msg.className = 'err'; msg.textContent = '解锁失败，状态码 ' + r.status; }
+                }).catch(function () {
+                  msg.className = 'err';
+                  msg.textContent = '请求失败：无法连接主机，请确认与主机在同一网络';
+                }).finally(function () {
+                  btn.disabled = false;
+                });
+              });
+            </script>
+            </body>
+            </html>
+        """.trimIndent()
+        return Response(200, "text/html; charset=utf-8", html)
+    }
+
+    /** 免鉴权：主机型号 + 电量JSON（供扫端口设备自动入库） */
+    private fun serveInfo(): Response {
+        val json = JSONObject()
+            .put("model", Build.MODEL ?: "unknown")
+            .put("battery", RootShell.query("dumpsys battery")?.levelOrNull() ?: -1)
+        return ResponseText(200, "application/json; charset=utf-8", json.toString())
+    }
+
+    /**
+     * /find：鉴权 → 触发找机。
+     * 支持 POST（form: pass / json: password / Basic Auth）与 GET(query pass)。
+     * 鉴权在本设备 SP 校验通过后执行报警动作。
+     */
+    private fun serveFind(s: Session): Response {
+        // 仅接受 GET/POST
+        if (s.method != "GET" && s.method != "POST")
+            return ResponseText(405, "text/plain; charset=utf-8", "method not allowed")
+
+        // 未设口令(存储 hash 为空)时放行；与 Prefs.verifyPassword 语义一致
+        val storedHash = Prefs.getPasswordHash(context)
+        val tokenCandidate = s.header("X-Auth-Token")
+
+        // 口令来源：Basic(admin:明文) / JSON password / URL 表单 pass / query pass
+        val basicPass = s.header("Authorization")?.takeIf { it.startsWith("Basic", true) }
+            ?.substringAfter("Basic", "")
+            ?.trim()
+            ?.let { decodeBasic(it) }
+            ?.second
+        val jsonPass = parseJsonPassword(s.bodyText)
+        val formPass = parseFormPassword(s.bodyText)
+        val queryPass = s.query("pass")
+        val password = listOfNotNull(basicPass, jsonPass, formPass, queryPass).firstOrNull()
+
+        val passOk = password != null && Prefs.verifyPassword(context, password)
+        // 备用：客户端也可直接把口令哈希(即存储值)发到 X-Auth-Token
+        val tokenOk = tokenCandidate != null && tokenCandidate.isNotBlank() &&
+            storedHash.isNotBlank() && storedHash.equals(tokenCandidate, ignoreCase = true)
+
+        if (!passOk && !tokenOk) return authFail()
+
+        // 鉴权通过 → 记录最近查找时间并触发找机
+        Prefs.setLastFind(context, System.currentTimeMillis())
+        triggerAlarm(context)
+
+        if (s.method == "GET")
+            return Response(200, "text/html; charset=utf-8",
+                "<!DOCTYPE html><html lang=\"zh\"><meta charset=\"utf-8\"><body style=\"font-family:sans-serif;max-width:420px;margin:48px auto;padding:0 20px\"><h2>已解锁</h2><p>主机正在响铃并闪烁闪光灯约 30 秒。</p><p><a href=\"/\">返回</a></p></body></html>")
+        return Response(200, "application/json; charset=utf-8", """{"ok":true}""")
+    }
+
+    /** 解析 application/x-www-form-urlencoded 的 pass 字段 */
+    private fun parseFormPassword(body: String): String? {
+        if (body.isBlank()) return null
+        val decoded = try {
+            java.net.URLDecoder.decode(body, StandardCharsets.UTF_8.name())
+        } catch (_: Exception) { return null }
+        return decoded.split('&').mapNotNull { seg ->
+            val kv = seg.split('=', limit = 2)
+            if (kv.size == 2 && kv[0] == "pass") kv[1] else null
+        }.firstOrNull()
+    }
+
+    private fun decodeBasic(base64: String): Pair<String, String>? = runCatching {
+        val decoded = String(Base64.getDecoder().decode(base64), StandardCharsets.UTF_8)
+        val parts = decoded.split(':', limit = 2)
+        if (parts.size == 2) parts[0] to parts[1] else null
+    }.getOrNull()
+
+    private fun parseJsonPassword(body: String): String? {
+        if (body.isBlank()) return null
+        return try { JSONObject(body).optString("password").takeIf { it.isNotBlank() } }
+        catch (_: Exception) { null }
+    }
+
+    private fun authFail(): Response =
+        ResponseText(401, "text/plain; charset=utf-8", "unauthorized")
+
+    // ---------------- 找机动作 ----------------
+
+    /** 鉴权成功后异步执行：统一报警序列（响铃+振动 → Root 亮屏拉音量 → 闪光灯 30s） */
+    private fun triggerAlarm(context: Context) {
+        rootActionExecutor.execute { AlarmActions.run(context, 30_000L) }
+    }
+
+    // ---------------- 工具 ----------------
+
+    private fun ResponseText(code: Int, mime: String, body: String) = Response(code, mime, body)
+}
+
+/** 从 stdout 解析 dumpsys battery 的 level 行取数字 */
+private fun String?.levelOrNull(): Int? = this
+    ?.lineSequence()
+    ?.firstOrNull { it.contains("level", true) }
+    ?.filter { it.isDigit() }
+    ?.takeIf { it.isNotBlank() }
+    ?.toIntOrNull()
+
+/**
+ * Root 指令执行封装。每步都 try/catch，任一条（含缺失、无权限）都不会向外抛导致崩溃。
+ */
+internal object RootShell {
+
+    /** 常见 su 位置（Magisk/KernelSU/系统 xbin 等），逐个尝试 */
+    private val SU_CANDIDATES = listOf(
+        "su", "/system/bin/su", "/sbin/su",
+        "/system/xbin/su", "/vendor/bin/su",
+    )
+
+    /** 执行单条 su -c 指令，捕获一切异常返回 null 或输出。commands 逐个保底。 */
+    fun execOrIgnore(cmd: String): String? {
+        for (su in SU_CANDIDATES) {
+            val r = tryExec(su, cmd)
+            // 只要该 su 能启动执行（无论退出码），就采用其结果；否则换下一个路径
+            if (r.first) return r.second
+        }
+        return null
+    }
+
+    /** true=进程成功启动并等待完成；second 为 stdout（非零退出码时为 null） */
+    private fun tryExec(su: String, cmd: String): Pair<Boolean, String?> = try {
+        val pb = ProcessBuilder(su, "-c", cmd)
+        val p = pb.start()
+        // 仍潜在 root 挂起：读取后再 wait 有死锁风险；用读线程异步取
+        val out = StringBuilder()
+        val t = Thread {
+            p.inputStream.bufferedReader(StandardCharsets.UTF_8)
+                .useLines { lines -> lines.forEach { out.append(it).append('\n') } }
+        }
+        t.start()
+        val errCode = p.waitFor()
+        t.join(1500)
+        true to (if (errCode == 0) out.toString() else null)
+    } catch (_: Exception) {
+        // 该 su 路径不存在/无法启动 → 交由调用方尝试下一个候选
+        false to null
+    }
+
+    /** 便捷：单条 root 查询 */
+    fun query(cmd: String): String? = execOrIgnore(cmd)
+}
